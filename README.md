@@ -126,6 +126,3 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-proxy.ps1 -ProcessName l
 
 仅在你拥有并管理的机器与账号上使用。项目不修改系统级网络配置，不注入任何第三方证书，不涉及绕过服务商账号验证。
 
-## License
-
-MIT
