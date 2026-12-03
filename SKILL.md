@@ -1,86 +1,88 @@
 ---
 name: win-ai-client-proxy
-description: 在 Windows 上让 Electron + 独立后端进程架构的 AI 客户端（Antigravity、Gemini CLI、Codex CLI、VS Code/Cursor 里的 AI 扩展、Claude Code 等）走本地 HTTP 代理，而不必开启 TUN 全局接管。当用户报告「必须开 TUN 才能用」「关掉代理就报 timeout / i-o timeout」「客户端提示 Model unavailable、503、连不上服务器」「开了 TUN 但本地内网、浏览器、git、pip 变慢」时使用本技能，完成代理端口探测、注入层级选择、启动器与桌面快捷方式生成、以及链路是否真正走代理的验证。
+description: Make Windows AI clients that follow the Electron-shell + separate-backend-process pattern (Antigravity, Gemini CLI, Codex CLI, Claude Code, AI extensions inside VS Code or Cursor) reach the internet through a local HTTP proxy instead of a global TUN adapter. Use when the user says they "have to turn on TUN for it to work", that turning the proxy off gives timeout or "i/o timeout", that the client shows "Model unavailable", 503, or "cannot connect to server", or that TUN works but LAN shares, the browser, git and pip got slow. Covers proxy port discovery, injection-level selection, launcher and desktop shortcut generation, and verification that traffic actually goes through the proxy.
 ---
 
-# Windows AI 客户端代理注入
+# Windows AI client proxy injection
 
-## 核心原理
+## Why this works the way it does
 
-这类客户端普遍是两层架构：**Electron/UI 层** + **独立后端进程**（Go、Rust 或 Node 写的语言服务）。真正发模型请求的是后端进程，而它经常不读系统代理设置。
+These clients are two layers: an **Electron/UI shell** plus a **separate backend process** (the language service, written in Go, Rust or Node). The backend is what actually talks to the model API, and it frequently ignores the Windows system proxy.
 
-注入层级由弱到强，按客户端实现选最低有效的一层：
+Inject at the lowest level that works for the client at hand:
 
-| 层级 | 手段 | 谁吃这一层 | 代价 |
+| Level | Mechanism | Who honours it | Cost |
 | --- | --- | --- | --- |
-| 1 | Windows 系统代理（注册表 Internet Settings） | 浏览器、Electron/Chromium 外壳 | 几乎为零，但后端进程常忽略 |
-| 2 | 环境变量 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | 用标准库（Go net/http、Rust reqwest、Node 部分库）的进程 | 零，但会被「自建 transport」的实现忽略 |
-| 3 | 启动参数 `--proxy-server` + `--proxy-bypass-list` | Chromium 系，且客户端会把该参数下发给内层进程 | 零，但依赖特定参数名 |
-| 4 | 进程级 hook（Proxifier / ProxyCap） | 任何进程都拦得住，按 exe 名字匹配 | 需装第三方商业软件 |
+| 1 | Windows system proxy (registry `Internet Settings`) | Browsers, the Electron/Chromium shell | Near zero, but the backend often ignores it |
+| 2 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` env vars | Processes using standard HTTP libs (Go `net/http`, Rust `reqwest`, most Node clients) | Zero, but ignored by hand-rolled transports |
+| 3 | Launch args `--proxy-server` + `--proxy-bypass-list` | Chromium-based shells, and clients that forward the flag to their inner service | Zero, but depends on the exact flag name |
+| 4 | Process-level hook (Proxifier / ProxyCap) | Anything, matched by exe name | Requires third-party paid software |
 
-**结论**：先试 2 和 3，两者任一成功就收工。层级 4 只在客户端「什么都不读」时用。
+Start at level 2, then 3. Either one working is enough.
 
-**本技能不采用 TUN / 虚拟网卡模式**。理由：它靠改全局默认路由来接管流量，代价是本地内网、NAS、git、pip、局域网服务一起被拖进去，且与用户「只想让这个客户端走代理、其余一切照旧」的诉求相冲突。若 1~4 全部失败，先怀疑参数写错、客户端没有完全退出重开、或代理端口本身不通——按 `references/diagnostics.md` 的连接表逐项排查，不要改用 TUN 掩盖问题。
+**This skill does not use TUN or virtual-adapter mode.** TUN takes over the default route for the whole machine, which drags LAN shares, NAS, `git`, `pip` and local services into the tunnel - the exact opposite of "only this one client should use the proxy". If levels 1-4 all fail, suspect a wrong flag, a client that was not fully quit and restarted, or a dead proxy port. Walk the connection tables in `references/diagnostics.md` before reaching for a tunnel adapter.
 
-## 执行流程
+## Procedure
 
-1. **探测现状**（必做，先看清再动手）
+1. **Observe before touching anything**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/diagnose.ps1 -Port 7890
 ```
 
-输出包括：代理客户端进程、监听端口、系统代理注册表、是否存在 TUN 虚拟网卡、默认路由是否被 TUN 接管、目标进程、目标进程的连接表、以及代理/直连双向连通性对比。
+Reports: proxy client processes, listening port, system proxy registry values, whether a TUN adapter exists, whether it owns the default route, the target process, the target process's connection table, and a proxy-vs-direct reachability comparison.
 
-2. **选定注入层级**：按 `references/clients.md` 里对应客户端的条目决定，不要凭猜测。已知结论：
+2. **Pick the injection level** from the matching entry in `references/clients.md`; do not guess. Known results:
 
-- Antigravity：**必须用 `--proxy-server`**，环境变量无效（其 Go 语言服务自建 transport，不读 env）
-- Codex CLI：**环境变量即可**（Rust reqwest 默认读 `HTTP_PROXY/HTTPS_PROXY`）
-- VS Code / Cursor 扩展：`"http.proxy"` 设置 + 用户级环境变量，然后完全退出编辑器再启动
-- Claude Code CLI：环境变量 `HTTPS_PROXY`（Node 侧读取）
+- **Antigravity**: `--proxy-server` is mandatory. Env vars do nothing - its Go language service builds its own transport and never reads them.
+- **Codex CLI**: env vars are enough (Rust `reqwest` reads `HTTP_PROXY` / `HTTPS_PROXY` by default).
+- **VS Code / Cursor extensions**: the `"http.proxy"` setting plus user-level env vars, then quit the editor completely and relaunch.
+- **Claude Code CLI**: `HTTPS_PROXY` env var (read on the Node side).
 
-3. **生成启动器**（层级 2/3 时）
+3. **Generate a launcher** (levels 2 and 3)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/make-launcher.ps1 `
-  -ExePath "C:\Users\<you>\AppData\Local\Programs\Antigravity\Antigravity.exe" `
-  -Port 7890 -Name "Antigravity 代理启动"
+  -ExePath "$env:LOCALAPPDATA\Programs\Antigravity\Antigravity.exe" `
+  -Port 7890 -Name "Antigravity (proxy)"
 ```
 
-产出：一个 `.cmd` 包装脚本 + 一个桌面快捷方式（快捷方式直接带参数，不依赖 cmd 也可）。
+Produces a `.cmd` wrapper next to the exe (falling back to the desktop when that directory is not writable) plus a desktop shortcut that carries the same arguments and the original icon. `-Mode EnvOnly` switches it to env-var-only injection for CLI clients.
 
-4. **验证链路**（唯一可信判据，不看界面）
+4. **Verify the path** - the connection table, never the UI
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/verify-proxy.ps1 -ProcessName language_server -Port 7890
 ```
 
-通过条件必须同时满足：
+All three must hold:
 
-- 目标进程到 `127.0.0.1:<Port>` 存在 ESTABLISHED 连接（数量 > 0）
-- 目标进程到外网 IP 无直连 ESTABLISHED 连接
-- 日志中不再出现 `dial tcp ... i/o timeout` 或 `context deadline exceeded`
+- at least one ESTABLISHED connection from the target process to `127.0.0.1:<Port>`
+- no ESTABLISHED connection from that process to an external IP
+- no `dial tcp ... i/o timeout` or `context deadline exceeded` in the log
 
-5. **失败则升级层级**：2 → 3 → 4，每次升级后重跑第 4 步验证。不要升级到 TUN。
+Exit codes: `0` pass, `1` fail, `2` process not running.
 
-## 状态判读（区分「卡死 / 在重试 / 网络挂」）
+5. **Escalate only when step 4 fails**: 2 → 3 → 4, re-verifying each time. Do not escalate to TUN.
 
-- 日志文件 `LastWriteTime` 仍在推进 + 进程 CPU 累计增长 → 进程活着
-- 日志出现 `attempt N failed (HTTP 503) ... No capacity` → 代理已通，是服务端容量或账号额度排队，与代理无关
-- 日志出现 `dial tcp <ip>:443: i/o timeout`、`context deadline exceeded` → 根本没走代理
-- 日志出现 `oauth2: invalid_grant` → 登录态失效，需重新登录
-- 日志数分钟不动、无 attempt、CPU 不涨 → 真死锁
+## Reading the state (stuck / retrying / actually broken)
 
-完整关键字表见 `references/diagnostics.md`。
+- Log `LastWriteTime` advancing and process CPU climbing → the process is alive.
+- `attempt N failed (HTTP 503) ... No capacity` → the proxy works; the server has no capacity or the account quota is queueing. Unrelated to networking.
+- `dial tcp <ip>:443: i/o timeout`, `context deadline exceeded` → traffic is not going through the proxy at all.
+- `oauth2: invalid_grant` → session expired, sign in again.
+- Log frozen for minutes, no `attempt` lines, flat CPU → genuinely wedged; restart the client.
 
-## 交付约束
+Full keyword table in `references/diagnostics.md`.
 
-- 不给用户装来路不明的「改验证流程」型扩展；本技能只做网络层注入
-- 不修改全局系统代理，不启用 TUN / 虚拟网卡；这两项属于用户环境里已有的状态，本技能只读取、只诊断，不代为开启
-- 每次改动后必须用连接表验证，不以「界面看起来正常」作为结论
-- 若客户端有自动更新，提醒用户更新后可能重置启动入口，需要重新指向包装脚本
+## Ground rules
 
-## 参考资源
+- Never install "verification bypass" extensions for the user; this skill only touches the network layer.
+- Do not modify the global system proxy and do not enable TUN or a virtual adapter. Those are pre-existing states to read and report on, not to switch on.
+- Verify with the connection table after every change. "The UI looks fine" is not evidence.
+- Warn that client auto-updates may reset the launch entry, so the shortcut must be re-pointed at the wrapper.
 
-- `references/clients.md`：各客户端的具体注入参数、已知坑、验证命令
-- `references/diagnostics.md`：错误关键字判读表、为什么系统代理常常无效、日志路径索引
+## References
+
+- `references/clients.md` - per-client flags, known pitfalls, verification commands
+- `references/diagnostics.md` - keyword-to-cause table, why the system proxy is often ignored, log paths

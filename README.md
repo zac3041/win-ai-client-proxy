@@ -47,6 +47,31 @@
 
 Antigravity 用户的用户级目录通常是 `%USERPROFILE%\.gemini\antigravity\user\skills\`；Claude Code / Codex 各自有对应的 skills 目录。只要 `SKILL.md` 在技能目录根部，Agent 就会按 `description` 触发它。
 
+**两种语言版本**：仓库里的 `SKILL.md` 是英文版，`SKILL.zh-CN.md` 是中文版，内容等价。中文环境下使用中文版效果更好——触发关键词（"必须开 TUN 才能用"、"i/o timeout"、"Model unavailable"）以中文原句写进 `description`，命中率更高；英文环境反之。切换方式：
+
+```powershell
+# 用中文版
+Copy-Item SKILL.zh-CN.md SKILL.md -Force
+# 用英文版（仓库默认）
+git checkout SKILL.md
+```
+
+脚本和两个 `references` 与语言无关，按参数调用即可。
+
+## 文件
+
+```
+SKILL.md              英文版技能定义（Agent 读取这个）
+SKILL.zh-CN.md         中文版技能定义
+scripts/
+  diagnose.ps1         现状探测：代理进程、端口、系统代理、TUN、默认路由、目标进程连接表
+  make-launcher.ps1    生成 .cmd 包装脚本 + 桌面快捷方式（Chromium / EnvOnly 两种模式）
+  verify-proxy.ps1     链路验证：连接数 + 直连数 + 日志关键字，带退出码
+references/
+  clients.md           各客户端注入参数与已知坑（英文）
+  diagnostics.md       错误关键字判读表与日志路径（英文）
+```
+
 ## 用法
 
 ### 1. 诊断
