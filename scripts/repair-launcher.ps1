@@ -124,12 +124,25 @@ $lnkOk = $false
 if (Test-Path -LiteralPath $lnkPath) {
   $ws = New-Object -ComObject WScript.Shell
   $lnk = $ws.CreateShortcut($lnkPath)
-  $lnkOk = (Test-Path -LiteralPath $lnk.TargetPath)
-  if ($Mode -eq 'Chromium' -and $lnk.Arguments -notmatch '--proxy-server') { $lnkOk = $false }
   Say ("  target: " + $lnk.TargetPath)
   Say ("  args: " + $lnk.Arguments)
+  $targetExists = Test-Path -LiteralPath $lnk.TargetPath
+  if (-not $targetExists) {
+    $lnkOk = $false
+  } elseif ($lnk.TargetPath -like '*.cmd') {
+    # preferred shape: a wrapper that exports env vars, which is what the backend actually reads
+    $body = Get-Content -LiteralPath $lnk.TargetPath -Raw -ErrorAction SilentlyContinue
+    $lnkOk = ($body -match [regex]::Escape($proxyUrl))
+  } else {
+    # direct exe target: only acceptable if it carries the flag, and only as a fallback
+    $lnkOk = ($lnk.Arguments -match '--proxy-server')
+    if ($lnkOk) {
+      $problems.Add("shortcut targets the exe directly - env vars are skipped, the backend may still dial out")
+      Say "  shortcut points at the exe, not the wrapper" 'Yellow'
+    }
+  }
   if (-not $lnkOk) {
-    $problems.Add("shortcut target missing or lacks --proxy-server")
+    $problems.Add("shortcut target missing, or wrapper/exe lacks the proxy setting")
     Say "  shortcut is broken" 'Yellow'
   } else {
     Say "  shortcut OK" 'Green'
@@ -142,71 +155,96 @@ if (Test-Path -LiteralPath $lnkPath) {
 if (-not $lnkOk) {
   $ws = New-Object -ComObject WScript.Shell
   $lnk = $ws.CreateShortcut($lnkPath)
+  # always point at the wrapper: a shortcut can carry arguments, but it cannot export env vars
+  $lnk.TargetPath = $storeCmdPath
+  $lnk.Arguments = ''
   $lnk.WorkingDirectory = $exeDir
   $lnk.IconLocation = "$ExePath,0"
   $lnk.Description = "Start $exeName through $proxyUrl"
-  if ($Mode -eq 'Chromium') {
-    $lnk.TargetPath = $ExePath
-    $lnk.Arguments = '--proxy-server="' + $proxyUrl + '" --proxy-bypass-list="' + $Bypass + '"'
-  } else {
-    $lnk.TargetPath = $storeCmdPath
-    $lnk.Arguments = ''
-  }
   $lnk.WindowStyle = 7
   $lnk.Save()
-  $fixed.Add("shortcut rebuilt")
-  Say "  -> shortcut rebuilt" 'Green'
+  $fixed.Add("shortcut rebuilt -> wrapper")
+  Say "  -> shortcut rebuilt (now targets the wrapper)" 'Green'
 }
 
 Say "`n=== 3. running instance ===" 'Cyan'
 
 $procName = $exeName
 # exclude helper processes: --type= (renderer/gpu/utility) and --import= (sidecar loader wrappers)
-$mains = Get-CimInstance Win32_Process -Filter "Name='$procName.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch '--import=' }
-if (-not $mains) {
-  $mains = Get-CimInstance Win32_Process -Filter "Name='$procName.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -notmatch '--type=' }
-}
+$allMains = Get-CimInstance Win32_Process -Filter "Name='$procName.exe'" -ErrorAction SilentlyContinue
+$mains = $allMains | Where-Object { $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch '--import=' }
+if (-not $mains) { $mains = $allMains | Where-Object { $_.CommandLine -notmatch '--type=' } }
 
 if (-not $mains) {
   Say "  client is not running"
 } else {
-  $proxyArgFound = $false
   foreach ($p in $mains) {
     $hasFlag = $p.CommandLine -match [regex]::Escape($proxyUrl)
-    if ($hasFlag) { $proxyArgFound = $true }
-    Say ("  pid={0} proxy-arg={1}" -f $p.ProcessId, $(if ($hasFlag) { 'yes' } else { 'no' }))
+    # informational only: on some builds the flag is parsed but never reaches the backend
+    Say ("  pid={0} proxy-arg={1} (informational)" -f $p.ProcessId, $(if ($hasFlag) { 'yes' } else { 'no' }))
   }
-  # one main process carrying the flag is enough: Electron forwards the proxy config to its children
-  if ($Mode -eq 'Chromium' -and -not $proxyArgFound) {
-    $needRestart = $true
-    $problems.Add("running instance lost --proxy-server")
-  }
-}
 
-if ($BackendProcess -and -not $needRestart) {
-  $conns = Get-NetTCPConnection -OwningProcess (Get-Process $BackendProcess -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id) -ErrorAction SilentlyContinue
-  $toProxy = ($conns | Where-Object { $_.RemotePort -eq $Port -and $_.RemoteAddress -eq '127.0.0.1' }).Count
-  Say ("  backend {0}: connections to {1} = {2}" -f $BackendProcess, $Port, $toProxy)
-  if ($toProxy -eq 0) {
-    $needRestart = $true
-    $problems.Add("backend has no connection to the proxy port")
+  # authoritative check: does the backend process actually hold connections to the proxy port?
+  $backendIds = @()
+  if ($BackendProcess) {
+    $backendIds = (Get-Process $BackendProcess -ErrorAction SilentlyContinue).Id
+    Say ("  backend {0} (from -BackendProcess)" -f $BackendProcess)
+  } else {
+    # auto-detect: direct children of the main process whose exe is not the client itself
+    $mainIds = $mains.ProcessId
+    $children = $allMains | Where-Object { $mainIds -contains $_.ParentProcessId } | Where-Object { $_.ProcessId -notin $mainIds }
+    foreach ($mainId in $mainIds) {
+      $kids = Get-CimInstance Win32_Process -Filter "ParentProcessId=$mainId" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike "$procName.exe" }
+      if ($kids) {
+        $backendIds += ($kids | Select-Object -ExpandProperty ProcessId)
+        Say ("  backend detected: " + (($kids | ForEach-Object { $_.Name + '(' + $_.ProcessId + ')' }) -join ', '))
+      }
+    }
+  }
+
+  if ($backendIds.Count -gt 0) {
+    $hit = 0
+    foreach ($bid in $backendIds) {
+      $conns = Get-NetTCPConnection -OwningProcess $bid -State Established -ErrorAction SilentlyContinue |
+        Where-Object { $_.RemoteAddress -eq '127.0.0.1' -and $_.RemotePort -eq $Port }
+      $hit += $conns.Count
+    }
+    $directIds = 0
+    foreach ($bid in $backendIds) {
+      $directIds += (Get-NetTCPConnection -OwningProcess $bid -ErrorAction SilentlyContinue |
+        Where-Object { $_.State -in @('Established', 'SynSent') -and $_.RemoteAddress -notmatch '^(127\.|0\.0\.0\.0|::)' } |
+        Where-Object { $_.RemotePort -ne $Port }).Count
+    }
+    Say ("  backend -> proxy {0} : {1} connection(s)" -f $Port, $hit)
+    Say ("  backend -> internet directly : {0} connection(s)" -f $directIds)
+    if ($hit -eq 0) {
+      $needRestart = $true
+      $problems.Add("backend holds no connection to the proxy port (it is dialing out directly)")
+    }
+  } else {
+    Say "  no backend process found; falling back to the command-line check" 'Yellow'
+    $proxyArgFound = $false
+    foreach ($p in $mains) { if ($p.CommandLine -match [regex]::Escape($proxyUrl)) { $proxyArgFound = $true } }
+    if ($Mode -eq 'Chromium' -and -not $proxyArgFound) {
+      $needRestart = $true
+      $problems.Add("running instance lost --proxy-server")
+    }
   }
 }
 
 if ($needRestart) {
   if ($Restart) {
-    Say "`n=== 4. restarting through the launcher ===" 'Cyan'
+    Say "`n=== 4. restarting through the wrapper ===" 'Cyan'
     Get-Process $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Get-Process language_server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 3000
     Start-Process -FilePath $storeCmdPath -WindowStyle Hidden
-    Say "  relaunched, waiting ${WaitSeconds}s"
+    Say "  relaunched via $storeCmdPath, waiting ${WaitSeconds}s"
     Start-Sleep -Seconds $WaitSeconds
-    $fixed.Add("relaunched with proxy arguments")
+    $fixed.Add("relaunched through the wrapper")
   } else {
-    Say "`n  WARNING: instance lost its proxy. Re-run with -Restart to fix." 'Yellow'
+    Say "`n  WARNING: the running instance is not using the proxy. Re-run with -Restart to fix." 'Yellow'
   }
 }
 

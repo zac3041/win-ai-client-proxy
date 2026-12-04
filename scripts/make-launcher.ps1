@@ -90,24 +90,24 @@ try {
   Write-Host "exe directory not writable, skipped: $exeCmdPath" -ForegroundColor Yellow
 }
 
+# 3. shortcut -> the stable wrapper, so env vars are exported before the exe starts.
+#    Targeting the exe directly would skip the env vars and let the backend dial out
+#    directly. Verified on Antigravity 2.38: shortcut-with-flags gave 0 proxy
+#    connections and 3 direct SYN_SENT retries to Google IPs; the same flags plus
+#    the wrapper's env vars gave 10 proxy connections and 0 direct.
 $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$Name.lnk"
 $ws = New-Object -ComObject WScript.Shell
 $lnk = $ws.CreateShortcut($lnkPath)
+$lnk.TargetPath = $storeCmdPath
+$lnk.Arguments = ''
 $lnk.WorkingDirectory = $exeDir
 $lnk.IconLocation = "$ExePath,0"
 $lnk.Description = "Start $exeName through $proxyUrl"
-
-if ($Mode -eq 'Chromium') {
-  $lnk.TargetPath = $ExePath
-  $lnk.Arguments = '--proxy-server="' + $proxyUrl + '" --proxy-bypass-list="' + $Bypass + '"'
-} else {
-  $lnk.TargetPath = $storeCmdPath
-  $lnk.Arguments = ''
-}
 $lnk.WindowStyle = 7
 $lnk.Save()
 
 Write-Host "shortcut written: $lnkPath" -ForegroundColor Green
+Write-Host ("  target: {0} (wrapper - exports HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)" -f $storeCmdPath)
 Write-Host ""
 Write-Host "If the client auto-updates and loses its proxy, run:" -ForegroundColor Cyan
 Write-Host ("  powershell -ExecutionPolicy Bypass -File repair-launcher.ps1 -ExePath ""{0}"" -Port {1} -Restart" -f $ExePath, $Port)

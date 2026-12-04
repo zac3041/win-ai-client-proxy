@@ -14,11 +14,15 @@ Inject at the lowest level that works for the client at hand:
 | Level | Mechanism | Who honours it | Cost |
 | --- | --- | --- | --- |
 | 1 | Windows system proxy (registry `Internet Settings`) | Browsers, the Electron/Chromium shell | Near zero, but the backend often ignores it |
-| 2 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` env vars | Processes using standard HTTP libs (Go `net/http`, Rust `reqwest`, most Node clients) | Zero, but ignored by hand-rolled transports |
-| 3 | Launch args `--proxy-server` + `--proxy-bypass-list` | Chromium-based shells, and clients that forward the flag to their inner service | Zero, but depends on the exact flag name |
+| 2 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` env vars | Processes using standard HTTP libs (Go `net/http`, Rust `reqwest`, most Node clients) | Zero, but the vars must be **inherited**; machine-level settings often are not |
+| 3 | Launch args `--proxy-server` + `--proxy-bypass-list` | Chromium-based shells | Zero, but may stop at the shell and never reach the backend |
 | 4 | Process-level hook (Proxifier / ProxyCap) | Anything, matched by exe name | Requires third-party paid software |
 
-Start at level 2, then 3. Either one working is enough.
+Use 2 and 3 **together** rather than choosing one. Measured on Antigravity 2.38: with only `--proxy-server`, the main process showed the flag while the backend kept dialing out (0 proxy connections, 3 direct SYN_SENT); the same flags plus env vars exported by a wrapper produced 11 proxy connections and 0 direct.
+
+**Env vars must come from the wrapping process, not from system settings.** On Windows, changing user-level environment variables does not refresh the already-running `explorer.exe`, so anything launched from the desktop afterwards inherits the stale environment. Export the vars inside a `.cmd` wrapper before `start`.
+
+**A shortcut can carry arguments but cannot export environment variables.** It must therefore point at the wrapper, never at the exe. This is the single most common way a correct-looking setup silently fails.
 
 **This skill does not use TUN or virtual-adapter mode.** TUN takes over the default route for the whole machine, which drags LAN shares, NAS, `git`, `pip` and local services into the tunnel - the exact opposite of "only this one client should use the proxy". If levels 1-4 all fail, suspect a wrong flag, a client that was not fully quit and restarted, or a dead proxy port. Walk the connection tables in `references/diagnostics.md` before reaching for a tunnel adapter.
 
@@ -34,7 +38,7 @@ Reports: proxy client processes, listening port, system proxy registry values, w
 
 2. **Pick the injection level** from the matching entry in `references/clients.md`; do not guess. Known results:
 
-- **Antigravity**: `--proxy-server` is mandatory. Env vars do nothing - its Go language service builds its own transport and never reads them.
+- **Antigravity**: needs env vars **and** the flag. The flag alone produces a false-positive state where the main process carries `--proxy-server` while the backend still dials out; system-level env vars alone fail too, because `explorer.exe` never refreshes. A wrapper that exports both is what works.
 - **Codex CLI**: env vars are enough (Rust `reqwest` reads `HTTP_PROXY` / `HTTPS_PROXY` by default).
 - **VS Code / Cursor extensions**: the `"http.proxy"` setting plus user-level env vars, then quit the editor completely and relaunch.
 - **Claude Code CLI**: `HTTPS_PROXY` env var (read on the Node side).
@@ -47,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File scripts/make-launcher.ps1 `
   -Port 7890 -Name "Antigravity (proxy)"
 ```
 
-Produces a `.cmd` wrapper next to the exe (falling back to the desktop when that directory is not writable) plus a desktop shortcut that carries the same arguments and the original icon. `-Mode EnvOnly` switches it to env-var-only injection for CLI clients.
+Produces a `.cmd` wrapper written twice (next to the exe, plus a stable copy under `%LOCALAPPDATA%\win-ai-client-proxy\`) and a desktop shortcut that **targets the wrapper**, not the exe - the shortcut needs the wrapper's exported env vars. `-Mode EnvOnly` drops the Chromium flags for CLI clients.
 
 4. **Verify the path** - the connection table, never the UI
 

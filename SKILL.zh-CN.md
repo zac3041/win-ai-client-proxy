@@ -14,11 +14,15 @@ description: 在 Windows 上让 Electron + 独立后端进程架构的 AI 客户
 | 层级 | 手段 | 谁吃这一层 | 代价 |
 | --- | --- | --- | --- |
 | 1 | Windows 系统代理（注册表 Internet Settings） | 浏览器、Electron/Chromium 外壳 | 几乎为零，但后端进程常忽略 |
-| 2 | 环境变量 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | 用标准库（Go net/http、Rust reqwest、Node 部分库）的进程 | 零，但会被「自建 transport」的实现忽略 |
-| 3 | 启动参数 `--proxy-server` + `--proxy-bypass-list` | Chromium 系，且客户端会把该参数下发给内层进程 | 零，但依赖特定参数名 |
+| 2 | 环境变量 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | 用标准库（Go net/http、Rust reqwest、Node 部分库）的进程 | 零，但要求变量被**目标进程继承**，全局设置往往不生效 |
+| 3 | 启动参数 `--proxy-server` + `--proxy-bypass-list` | Chromium 系外壳 | 零，但可能只作用于外壳、不下发给后端 |
 | 4 | 进程级 hook（Proxifier / ProxyCap） | 任何进程都拦得住，按 exe 名字匹配 | 需装第三方商业软件 |
 
-**结论**：先试 2 和 3，两者任一成功就收工。层级 4 只在客户端「什么都不读」时用。
+**结论**：2 和 3 常常要一起用，不要二选一。实测 Antigravity 2.38：只传 `--proxy-server` 时主进程命令行了有参数、后端却仍在直连（0 条代理连接 / 3 条直连 SYN_SENT）；把环境变量和参数一起通过包装脚本注入后才变成 11 条代理连接 / 0 条直连。
+
+**环境变量必须来自「包裹进程」，不能只设在系统级**：Windows 用户级环境变量改了之后，已经在运行的 `explorer.exe` 不会刷新，从桌面/开始菜单启动的新进程继承不到。所以变量要由 `.cmd` 包装脚本在执行 `start` 之前 `set`，子进程才能继承。
+
+**快捷方式只能携带参数，不能导出环境变量**。因此快捷方式必须指向包装脚本，不能直接指向 exe。这一点是最容易出错的地方（详见 `references/clients.md` 的实测对照表）。
 
 **本技能不采用 TUN / 虚拟网卡模式**。理由：它靠改全局默认路由来接管流量，代价是本地内网、NAS、git、pip、局域网服务一起被拖进去，且与用户「只想让这个客户端走代理、其余一切照旧」的诉求相冲突。若 1~4 全部失败，先怀疑参数写错、客户端没有完全退出重开、或代理端口本身不通——按 `references/diagnostics.md` 的连接表逐项排查，不要改用 TUN 掩盖问题。
 
@@ -34,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File scripts/diagnose.ps1 -Port 7890
 
 2. **选定注入层级**：按 `references/clients.md` 里对应客户端的条目决定，不要凭猜测。已知结论：
 
-- Antigravity：**必须用 `--proxy-server`**，环境变量无效（其 Go 语言服务自建 transport，不读 env）
+- Antigravity：**环境变量 + `--proxy-server` 同时给**。单独给参数会出现在「主进程有参数、后端仍直连」的假通状态；单独给系统级环境变量也不行（explorer.exe 不刷新，子进程继承不到）。必须由包装脚本同时导出变量并传参
 - Codex CLI：**环境变量即可**（Rust reqwest 默认读 `HTTP_PROXY/HTTPS_PROXY`）
 - VS Code / Cursor 扩展：`"http.proxy"` 设置 + 用户级环境变量，然后完全退出编辑器再启动
 - Claude Code CLI：环境变量 `HTTPS_PROXY`（Node 侧读取）
@@ -47,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File scripts/make-launcher.ps1 `
   -Port 7890 -Name "Antigravity 代理启动"
 ```
 
-产出：一个 `.cmd` 包装脚本 + 一个桌面快捷方式（快捷方式直接带参数，不依赖 cmd 也可）。
+产出：一个 `.cmd` 包装脚本（写两份：exe 旁 + `%LOCALAPPDATA%\win-ai-client-proxy\` 稳定副本）+ 一个桌面快捷方式。**快捷方式指向 wrapper，不指向 exe**——它需要 wrapper 导出的环境变量。
 
 4. **验证链路**（唯一可信判据，不看界面）
 
