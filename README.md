@@ -66,11 +66,41 @@ SKILL.zh-CN.md         中文版技能定义
 scripts/
   diagnose.ps1         现状探测：代理进程、端口、系统代理、TUN、默认路由、目标进程连接表
   make-launcher.ps1    生成 .cmd 包装脚本 + 桌面快捷方式（Chromium / EnvOnly 两种模式）
+  repair-launcher.ps1  更新后自愈：补齐启动器、校验快捷方式、检测运行实例是否丢了参数
   verify-proxy.ps1     链路验证：连接数 + 直连数 + 日志关键字，带退出码
 references/
   clients.md           各客户端注入参数与已知坑（英文）
   diagnostics.md       错误关键字判读表与日志路径（英文）
 ```
+
+## 自动更新后的自愈
+
+这是实践中最高频的失败场景。客户端更新完会以 `--updated` 自己拉起一个新进程，**不带任何启动参数**，于是直连；同时更新器还会重建安装目录，把 exe 旁边的 `.cmd` 删掉，桌面快捷方式随之指向空文件。
+
+`make-launcher.ps1` 因此把启动器写两份：
+
+```
+%LOCALAPPDATA%\win-ai-client-proxy\launch-<slug>-proxy.cmd   ← 稳定副本，更新不动这里
+<安装目录>\launch-<slug>-proxy.cmd                            ← 方便使用，可能被更新抹掉
+```
+
+`repair-launcher.ps1` 检查四处并修复能修的：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/repair-launcher.ps1 `
+  -ExePath "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe" -Restart
+```
+
+| 检查项 | 修法 |
+| --- | --- |
+| 稳定副本是否存在、端口是否正确 | 调 `make-launcher.ps1` 重建 |
+| exe 旁副本是否存在 | 重建（目录不可写则跳过） |
+| 桌面快捷方式目标是否有效、是否带 `--proxy-server` | 重建快捷方式 |
+| 运行中实例命令行是否带 `--proxy-server` | `-Restart` 时杀掉重启，否则以退出码 `3` 退出 |
+
+附加参数：`-BackendProcess language_server`（改用连接表判定，证据更硬）、`-InstallAutostart`（登录时自检，写入启动文件夹）、`-UninstallAutostart`。退出码 `0` 健康 / `3` 需重启 / `1` 无法修复。
+
+脚本会排除 `--type=` 的子进程和 `--import=` 的 sidecar 包装进程，只有**所有主进程都不带参数**时才算失效——Electron 会把代理配置下发给子进程，逐个要求会误报。
 
 ## 用法
 
@@ -117,8 +147,8 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-proxy.ps1 -ProcessName l
 
 ## 已知限制
 
-- 客户端自动更新后可能重置启动入口，需要重新指向包装脚本
-- 从开始菜单、任务栏、托盘启动会绕开参数，退回直连
+- 客户端自动更新会重置启动入口（常见是更新器把 exe 旁的包装脚本一起删掉），用 `repair-launcher.ps1 -Restart` 恢复
+- 从开始菜单、任务栏、托盘启动会绕开参数，退回直连——这类入口无法被包装，只能从快捷方式启动
 - 不处理账号层面的地区限制：Google / OpenAI 的服务资格校验与代理无关
 - 不使用 TUN / 虚拟网卡，也不修改全局系统代理；这类全局接管会拖慢本地内网、git 与 pip，本技能只为「单个客户端走代理」这一件事服务
 

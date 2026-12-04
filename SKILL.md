@@ -75,12 +75,36 @@ Exit codes: `0` pass, `1` fail, `2` process not running.
 
 Full keyword table in `references/diagnostics.md`.
 
+## Surviving auto-updates
+
+Client auto-updates are the most common way this setup breaks, and usually **two failures land at once**: the updater terminates the old instance and relaunches with `--updated` and no inherited arguments (so it goes direct), while also rebuilding the install directory and deleting the `.cmd` that sat next to the exe (so the desktop shortcut points at nothing).
+
+Handle it in two layers:
+
+- `make-launcher.ps1` writes the launcher twice: next to the exe (convenience) and into a **stable copy** under `%LOCALAPPDATA%\win-ai-client-proxy\`, which an install-directory rebuild does not touch.
+- `repair-launcher.ps1` checks and repairs: stable copy, exe-dir copy, desktop shortcut, and **whether the running instance's command line actually carries `--proxy-server`**. That last check is the one that matters - every file on disk can be correct while the live process silently ignores the proxy.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/repair-launcher.ps1 `
+  -ExePath "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe" -Restart
+```
+
+Flags:
+
+- without `-Restart`: diagnose only; exits `3` when the instance lost its proxy and never kills anything on its own
+- `-BackendProcess language_server`: also judge by connection table, which is stronger evidence than the command line
+- `-InstallAutostart` / `-UninstallAutostart`: add or remove a Startup-folder entry so the check runs at every logon
+
+Exit codes: `0` healthy, `3` restart needed but not performed, `1` unrepairable.
+
+When identifying the running instance, helper processes are excluded: `--type=` (renderer, GPU, utility) and `--import=` (sidecar loader wrappers). **One** main process carrying the flag is enough - Electron forwards proxy configuration to its children, so demanding the flag on every process produces false alarms.
+
 ## Ground rules
 
 - Never install "verification bypass" extensions for the user; this skill only touches the network layer.
 - Do not modify the global system proxy and do not enable TUN or a virtual adapter. Those are pre-existing states to read and report on, not to switch on.
 - Verify with the connection table after every change. "The UI looks fine" is not evidence.
-- Warn that client auto-updates may reset the launch entry, so the shortcut must be re-pointed at the wrapper.
+- Warn that client auto-updates may reset the launch entry. Ship `repair-launcher.ps1` alongside the launcher and tell the user that a single `-Restart` run recovers after an update.
 
 ## References
 

@@ -2,6 +2,10 @@
 <#
 .SYNOPSIS
   Build a proxy launcher (.cmd) and a desktop shortcut for a desktop AI client.
+.DESCRIPTION
+  Writes the launcher twice: next to the exe (convenient) and into a stable store
+  directory under LOCALAPPDATA, which client auto-updates do not touch. The store
+  copy is what makes repair-launcher.ps1 able to restore a wiped launcher.
 .PARAMETER ExePath
   Full path to the client executable.
 .PARAMETER Port
@@ -13,6 +17,8 @@
   EnvOnly  = only inject HTTP_PROXY/HTTPS_PROXY/ALL_PROXY environment variables (Codex CLI, Claude Code).
 .PARAMETER Bypass
   Semicolon separated bypass list passed to Chromium clients.
+.PARAMETER StoreDir
+  Stable directory for the backup launcher. Default: %LOCALAPPDATA%\win-ai-client-proxy
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File make-launcher.ps1 -ExePath "C:\Program Files\Foo\Foo.exe" -Port 7890
 .EXAMPLE
@@ -23,12 +29,17 @@ param(
   [int]$Port = 7890,
   [string]$Name = "",
   [ValidateSet('Chromium', 'EnvOnly')][string]$Mode = 'Chromium',
-  [string]$Bypass = '127.0.0.1;localhost;192.168.*;10.*;172.16.*;*.local'
+  [string]$Bypass = '127.0.0.1;localhost;192.168.*;10.*;172.16.*;*.local',
+  [string]$StoreDir = ""
 )
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
   Write-Host "ERROR: exe not found: $ExePath" -ForegroundColor Red
   exit 1
+}
+
+if ([string]::IsNullOrWhiteSpace($StoreDir)) {
+  $StoreDir = Join-Path $env:LOCALAPPDATA 'win-ai-client-proxy'
 }
 
 $exe      = Get-Item -LiteralPath $ExePath
@@ -38,7 +49,9 @@ $slug     = ($exeName -replace '[^A-Za-z0-9_.-]', '-').ToLower()
 $proxyUrl = "http://127.0.0.1:$Port"
 if ([string]::IsNullOrWhiteSpace($Name)) { $Name = "$exeName (Proxy)" }
 
-$cmdPath = Join-Path $exeDir "launch-$slug-proxy.cmd"
+$fileName = "launch-$slug-proxy.cmd"
+$exeCmdPath   = Join-Path $exeDir $fileName
+$storeCmdPath = Join-Path $StoreDir $fileName
 
 $startLine = if ($Mode -eq 'Chromium') {
   'start "" "' + $ExePath + '" --proxy-server="' + $proxyUrl + '" --proxy-bypass-list="' + $Bypass + '"'
@@ -57,19 +70,24 @@ $startLine
 exit
 "@
 
+# 1. stable copy first - this is the one that survives auto-updates
+if (-not (Test-Path -LiteralPath $StoreDir)) {
+  New-Item -ItemType Directory -Path $StoreDir -Force | Out-Null
+}
 try {
-  Set-Content -LiteralPath $cmdPath -Value $cmdBody -Encoding ASCII -NoNewline -ErrorAction Stop
-  Write-Host "launcher written: $cmdPath" -ForegroundColor Green
+  Set-Content -LiteralPath $storeCmdPath -Value $cmdBody -Encoding ASCII -NoNewline -ErrorAction Stop
+  Write-Host "launcher written (stable): $storeCmdPath" -ForegroundColor Green
 } catch {
-  $fallback = Join-Path ([Environment]::GetFolderPath('Desktop')) "launch-$slug-proxy.cmd"
-  try {
-    Set-Content -LiteralPath $fallback -Value $cmdBody -Encoding ASCII -NoNewline -ErrorAction Stop
-    $cmdPath = $fallback
-    Write-Host "exe directory not writable, launcher written to: $fallback" -ForegroundColor Yellow
-  } catch {
-    Write-Host "ERROR: cannot write launcher: $($_.Exception.Message)" -ForegroundColor Red
-    exit 1
-  }
+  Write-Host "ERROR: cannot write stable launcher: $($_.Exception.Message)" -ForegroundColor Red
+  exit 1
+}
+
+# 2. convenience copy next to the exe - best effort, wiped by some updaters
+try {
+  Set-Content -LiteralPath $exeCmdPath -Value $cmdBody -Encoding ASCII -NoNewline -ErrorAction Stop
+  Write-Host "launcher written (exe dir): $exeCmdPath"
+} catch {
+  Write-Host "exe directory not writable, skipped: $exeCmdPath" -ForegroundColor Yellow
 }
 
 $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) "$Name.lnk"
@@ -83,7 +101,7 @@ if ($Mode -eq 'Chromium') {
   $lnk.TargetPath = $ExePath
   $lnk.Arguments = '--proxy-server="' + $proxyUrl + '" --proxy-bypass-list="' + $Bypass + '"'
 } else {
-  $lnk.TargetPath = $cmdPath
+  $lnk.TargetPath = $storeCmdPath
   $lnk.Arguments = ''
 }
 $lnk.WindowStyle = 7
@@ -91,5 +109,7 @@ $lnk.Save()
 
 Write-Host "shortcut written: $lnkPath" -ForegroundColor Green
 Write-Host ""
+Write-Host "If the client auto-updates and loses its proxy, run:" -ForegroundColor Cyan
+Write-Host ("  powershell -ExecutionPolicy Bypass -File repair-launcher.ps1 -ExePath ""{0}"" -Port {1} -Restart" -f $ExePath, $Port)
 Write-Host "Next: launch from the shortcut, then verify with:" -ForegroundColor Cyan
 Write-Host ("  powershell -ExecutionPolicy Bypass -File verify-proxy.ps1 -ProcessName <{0} backend process> -Port {1}" -f $slug, $Port)

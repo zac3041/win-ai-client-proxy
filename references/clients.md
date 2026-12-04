@@ -11,6 +11,30 @@ Each entry: how to inject, why, how to verify, known pitfalls.
 - **Pitfalls**: launching from Start Menu, taskbar, tray, or auto-update relaunch drops the flag and silently reverts to direct dialing. Always launch via the wrapper `.cmd` or the shortcut that carries the arguments.
 - **Logs**: `%APPDATA%\Antigravity\logs\language_server.log`, `...\main.log`.
 
+### Observed auto-update incident (Antigravity 2.38.0, Windows)
+
+Symptom reported by the user: dialog **"Error Loading Models"**
+
+```
+Get "https://www.googleapis.com/oauth2/v2/userinfo": Post "https://oauth2.googleapis.com/token":
+dial tcp 74.125.204.95:443: connectex: A connection attempt failed because the connected
+party did not properly respond ... or established connection failed ...
+```
+
+Diagnosis from the machine, not from the UI:
+
+| Evidence | Value |
+| --- | --- |
+| main process command line | `Antigravity.exe --updated` - no `--proxy-server` |
+| `language_server.exe` command line | no proxy flags at all |
+| connections to `127.0.0.1:7890` | 0 |
+| `launch-antigravity-proxy.cmd` in the install dir | **deleted** by the updater (install dir was rebuilt) |
+| desktop shortcut | still present, but pointed at the deleted file |
+
+So the update broke the setup twice over: the live process went direct, and the launcher it should have been started from no longer existed. Fix: `repair-launcher.ps1 -Restart` (rebuilds the launcher in both the install dir and the stable LOCALAPPDATA store, repairs the shortcut, then relaunches). Verified afterwards: 12 ESTABLISHED connections to 7890, 0 direct.
+
+Lesson for future sessions: when a Chromium-based client suddenly dials Google IPs directly, check the main process command line **before** touching any proxy setting.
+
 ## Codex CLI (OpenAI, Rust binary)
 
 - **Inject**: environment variables only. Rust `reqwest` reads `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` by default.

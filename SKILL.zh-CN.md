@@ -73,12 +73,36 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-proxy.ps1 -ProcessName l
 
 完整关键字表见 `references/diagnostics.md`。
 
+## 更新后自愈
+
+客户端自动更新是这套方案最常见的失效点，而且往往是**两个后果同时出现**：更新程序终结旧实例、以 `--updated` 重新拉起一个不带任何参数的新进程（于是直连），同时重建安装目录、把放在 exe 旁边的 `.cmd` 删掉（于是桌面快捷方式指向空文件）。
+
+分两层处理：
+
+- `make-launcher.ps1` 把启动器写两份：exe 旁边一份（方便），以及 `%LOCALAPPDATA%\win-ai-client-proxy\` 下的**稳定副本**，安装目录被重建也不会丢
+- `repair-launcher.ps1` 负责自检自愈：检查稳定副本、exe 旁副本、桌面快捷方式、以及**运行中实例的命令行是否带 `--proxy-server`**，缺什么补什么
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/repair-launcher.ps1 `
+  -ExePath "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe" -Restart
+```
+
+参数：
+
+- 不加 `-Restart`：只诊断，实例丢了参数时以退出码 `3` 结束，不擅自杀进程
+- `-BackendProcess language_server`：额外用连接表判定，比只看命令行更硬
+- `-InstallAutostart` / `-UninstallAutostart`：在启动文件夹放/删一条，每次登录自检
+
+退出码：`0` 健康，`3` 需要重启但未重启，`1` 无法修复。
+
+判定"运行中实例"时会排除 `--type=`（渲染、GPU、工具进程）和 `--import=`（sidecar loader 包装进程），只要**主进程里有一个**带 `--proxy-server` 就算通过——Electron 会把代理配置下发给子进程，逐个要求反而全是误报。
+
 ## 交付约束
 
 - 不给用户装来路不明的「改验证流程」型扩展；本技能只做网络层注入
 - 不修改全局系统代理，不启用 TUN / 虚拟网卡；这两项属于用户环境里已有的状态，本技能只读取、只诊断，不代为开启
 - 每次改动后必须用连接表验证，不以「界面看起来正常」作为结论
-- 若客户端有自动更新，提醒用户更新后可能重置启动入口，需要重新指向包装脚本
+- 若客户端有自动更新，交付时就把 `repair-launcher.ps1` 一起交给用户，并说明更新后跑一次 `-Restart` 即可恢复
 
 ## 参考资源
 
