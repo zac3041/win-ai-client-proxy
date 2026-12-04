@@ -215,18 +215,39 @@ Say ("  problems : " + $(if ($problems.Count) { $problems -join '; ' } else { 'n
 Say ("  fixed    : " + $(if ($fixed.Count) { $fixed -join '; ' } else { 'none' })) 'Green'
 
 if ($InstallAutostart -or $UninstallAutostart) {
-  $startup = [Environment]::GetFolderPath('Startup')
-  $autoPath = Join-Path $startup "win-ai-client-proxy-$slug.cmd"
-  if ($UninstallAutostart -and (Test-Path -LiteralPath $autoPath)) {
-    Remove-Item -LiteralPath $autoPath -Force
-    Say "`n  autostart entry removed: $autoPath" 'Green'
+  $startup  = [Environment]::GetFolderPath('Startup')
+  # a .lnk carries arguments as Unicode; a .cmd would mangle non-ASCII names through the console code page
+  $autoLnk  = Join-Path $startup "win-ai-client-proxy-$slug.lnk"
+  $legacyCmd = Join-Path $startup "win-ai-client-proxy-$slug.cmd"
+
+  if (Test-Path -LiteralPath $legacyCmd) {
+    Remove-Item -LiteralPath $legacyCmd -Force -ErrorAction SilentlyContinue
   }
+
+  if ($UninstallAutostart) {
+    if (Test-Path -LiteralPath $autoLnk) {
+      Remove-Item -LiteralPath $autoLnk -Force
+      Say "`n  autostart entry removed: $autoLnk" 'Green'
+    } else {
+      Say "`n  no autostart entry to remove" 
+    }
+  }
+
   if ($InstallAutostart) {
     $self = $MyInvocation.MyCommand.Path
     if (-not $self) { $self = Join-Path $PSScriptRoot 'repair-launcher.ps1' }
-    $autoBody = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$self`" -ExePath `"$ExePath`" -Port $Port -Name `"$Name`" -Mode $Mode -Restart -Quiet`r`n"
-    Set-Content -LiteralPath $autoPath -Value $autoBody -Encoding ASCII
-    Say "`n  autostart entry installed: $autoPath" 'Green'
+    $psExe = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+    if (-not $psExe) { $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
+
+    $ws = New-Object -ComObject WScript.Shell
+    $al = $ws.CreateShortcut($autoLnk)
+    $al.TargetPath = $psExe
+    $al.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ExePath "{1}" -Port {2} -Name "{3}" -Mode {4} -Restart -Quiet' -f $self, $ExePath, $Port, $Name, $Mode
+    $al.WorkingDirectory = $StoreDir
+    $al.WindowStyle = 7
+    $al.Description = "Verify $exeName still uses the proxy on logon"
+    $al.Save()
+    Say "`n  autostart entry installed: $autoLnk" 'Green'
   }
 }
 
