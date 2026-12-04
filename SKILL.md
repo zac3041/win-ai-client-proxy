@@ -26,6 +26,18 @@ Use 2 and 3 **together** rather than choosing one. Measured on Antigravity 2.38:
 
 **This skill does not use TUN or virtual-adapter mode.** TUN takes over the default route for the whole machine, which drags LAN shares, NAS, `git`, `pip` and local services into the tunnel - the exact opposite of "only this one client should use the proxy". If levels 1-4 all fail, suspect a wrong flag, a client that was not fully quit and restarted, or a dead proxy port. Walk the connection tables in `references/diagnostics.md` before reaching for a tunnel adapter.
 
+## Quick start (one command)
+
+For the common case you do not need the manual steps below - `setup.ps1` auto-detects the installed client, builds the wrapper, and points a shortcut at it:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File setup.ps1                      # auto-detect
+powershell -ExecutionPolicy Bypass -File setup.ps1 -ExePath "C:\Apps\Cursor\Cursor.exe" -Port 7890 -Autostart
+powershell -ExecutionPolicy Bypass -File uninstall.ps1 -ExePath "C:\Apps\Cursor\Cursor.exe"
+```
+
+It writes nothing outside `%LOCALAPPDATA%\win-ai-client-proxy\`, the desktop, and the optional Startup entry - no service, no adapter, no registry edit. Use the manual procedure below when the client is unknown or auto-detection is wrong.
+
 ## Procedure
 
 1. **Observe before touching anything**

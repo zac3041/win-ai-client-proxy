@@ -1,167 +1,115 @@
 # win-ai-client-proxy
 
-> 让 Windows 上的 AI 客户端走本地 HTTP 代理，而不必开 TUN。
-> Make Windows AI clients use a local HTTP proxy instead of hijacking your whole network with TUN.
+让 Windows 上的 AI 客户端走本地 HTTP 代理，**不开 TUN、不装虚拟网卡、不改默认路由**。
 
-一个 Agent Skill（Claude Skill / Codex Skill 格式），包含诊断、启动器生成、链路验证三个 PowerShell 脚本，以及各客户端的注入配方。
+> 一句话原理：给客户端做一个启动器，在启动的**那一刻**把 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 导进环境，再拉起来。Electron 的后端进程（`language_server` 之类）继承这些变量，于是所有出网请求都走你的 `127.0.0.1:7890`，而你的内网、NAS、git、pip、Docker、游戏全部照旧走物理网卡。
+
+只影响这一个程序，不动系统任何一处。Make Windows AI clients use a local HTTP proxy instead of hijacking your whole network with TUN.
 
 ---
 
-## 它解决什么问题
+## 为什么不用 TUN
 
-很多桌面 AI 客户端是两层结构：**Electron 界面 + 独立后端进程**（Go / Rust / Node 写的语言服务）。真正发模型请求的是后端进程，而它经常：
+| | TUN / 虚拟网卡 | 本项目 |
+|---|---|---|
+| 影响范围 | 全系统所有流量 | 只有这一个进程树 |
+| 内网 / NAS / 打印机 | 可能变慢或被劫持，要手写绕过规则 | 零影响，默认直连 |
+| 需要管理员权限 | 是 | 否 |
+| 需要装驱动 / 改路由表 | 是 | 否 |
+| 卸载 | 卸驱动、清路由、清规则 | 删两个文件 |
+| 代价 | — | 必须**从这个启动器**启动客户端，直连 exe 不走代理 |
 
-- 不读 Windows 系统代理（注册表里那个）
-- 不读 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量（自建 transport，绕过了标准库默认行为）
+如果你只在乎"这一个客户端能用"，TUN 是过度方案。这个项目就是那个更小的解。
 
-结果就是：浏览器能用、客户端一直报 `i/o timeout`、`Model unavailable`、`agent terminated`。于是大家去开 TUN —— 全局接管网卡，本地内网、NAS、git、pip 一起被拖慢。
+## 它是怎么生效的（三层，缺一层就白配）
 
-这个技能做的事，是把"全局接管"换成"只让这个进程走代理"。
+1. **启动器导出环境变量** —— 这是真正起作用的那层。后端子进程继承 `HTTPS_PROXY`，自己就会走代理。
+2. **`--proxy-server` 参数** —— 给 Chromium 渲染层用（登录页、内嵌浏览器）。**注意：主进程命令行里有这个参数，不代表后端走了代理**，光靠它是假象。
+3. **快捷方式指向启动器，不是 exe** —— 指向 exe 就没有第 1 层。实测：指向 exe 时后端 0 条代理连接、3 条直连 SYN_SENT；指向启动器时 10 条代理连接、0 条直连。
 
-## 原理（注入层级，由弱到强）
+还有两个坑值得先说：
 
-| 层级 | 手段 | 谁吃这一层 |
-| --- | --- | --- |
-| 1 | Windows 系统代理 | 浏览器、Electron 外壳 |
-| 2 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | Go net/http、Rust reqwest、多数 Node 库 |
-| 3 | `--proxy-server` + `--proxy-bypass-list` | Chromium 系，但可能只作用于外壳、不下发给后端 |
-| 4 | 进程级 hook（Proxifier / ProxyCap） | 什么都不读的进程 |
+- **Windows 用户级环境变量改完不生效**：已经在跑的 `explorer.exe` 不会刷新，从桌面启动的程序继承的是旧环境。所以变量必须由"启动那一刻的父进程"导出——这就是必须有启动器的原因。
+- **客户端自动更新会毁掉入口**：`Antigravity.exe --updated` 重新拉起时参数全丢，更新器还会重建安装目录、删掉 exe 旁边的启动器，快捷方式指向空文件，症状是 `Error Loading Models` + `dial tcp ... connectex`。本项目的启动器在 `%LOCALAPPDATA%\win-ai-client-proxy\` 有稳定副本，`repair-launcher.ps1` 能自检自愈。
 
-**先试 2 和 3，任一成功就不需要第 4 层，更不需要 TUN。**
-
-但别把 2 和 3 当二选一。实测 Antigravity 2.38 出现过一个能骗过所有检查的假通状态：
-
-| 启动方式 | 主进程有 `--proxy-server` | 后端连到代理 | 后端直连 Google |
-| --- | --- | --- | --- |
-| 快捷方式直指 exe（带参数） | 是 | **0** | **3（SYN_SENT）** |
-| 快捷方式指向包装脚本（变量 + 参数） | 是 | **11** | **0** |
-
-主进程有参数完全不代表后端走了代理。真正起作用的是包装脚本导出的环境变量被后端进程继承——而 Windows 用户级环境变量改完不会刷新已在运行的 `explorer.exe`，从桌面启动的程序继承到的还是旧环境。快捷方式能带参数、但导不出环境变量，所以**它必须指向包装脚本，不能指向 exe**。
-
-本技能**刻意不提供 TUN / 虚拟网卡模式**：它靠改全局默认路由接管流量，会把内网、NAS、git、pip、局域网服务一起拖进隧道，代价远大于收益。1~4 层都失败时，问题通常是参数写错、客户端没有完全退出重开，或代理端口本身不通——按连接表排查，不要用 TUN 掩盖。
-
-已经实测确认的关键结论：
-
-- **Antigravity**：环境变量完全无效（`language_server.exe` 是 Go + 自建 transport），必须用 `--proxy-server`。加上后 `language_server` 到代理端口稳定 7~8 条 ESTABLISHED、0 条直连。
-- **Codex CLI**：Rust reqwest，环境变量即可，不需要任何参数。
-- **VS Code / Cursor 扩展**：`http.proxy` 设置 + 用户级环境变量，且必须完全退出重开。
-
-## 安装
-
-把整个目录放进你的 skills 目录：
-
-```
-<workspace>/.user_skills/win-ai-client-proxy/
-```
-
-Antigravity 用户的用户级目录通常是 `%USERPROFILE%\.gemini\antigravity\user\skills\`；Claude Code / Codex 各自有对应的 skills 目录。只要 `SKILL.md` 在技能目录根部，Agent 就会按 `description` 触发它。
-
-**两种语言版本**：仓库里的 `SKILL.md` 是英文版，`SKILL.zh-CN.md` 是中文版，内容等价。中文环境下使用中文版效果更好——触发关键词（"必须开 TUN 才能用"、"i/o timeout"、"Model unavailable"）以中文原句写进 `description`，命中率更高；英文环境反之。切换方式：
+## 30 秒上手
 
 ```powershell
-# 用中文版
-Copy-Item SKILL.zh-CN.md SKILL.md -Force
-# 用英文版（仓库默认）
-git checkout SKILL.md
+git clone https://github.com/zac3041/win-ai-client-proxy.git
+cd win-ai-client-proxy
+
+# 自动识别已安装的客户端（Antigravity / Cursor / VS Code / Windsurf / Trae / Claude / ChatGPT / codex / gemini CLI）
+powershell -ExecutionPolicy Bypass -File setup.ps1
+
+# 或显式指定，顺带开机自启
+powershell -ExecutionPolicy Bypass -File setup.ps1 -ExePath "C:\Apps\Cursor\Cursor.exe" -Port 7890 -Autostart
 ```
 
-脚本和两个 `references` 与语言无关，按参数调用即可。
+然后**从桌面新建的快捷方式启动**客户端（不要再双击原来的 exe）。
+
+验证它真的走了代理（看连接表，不看界面）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/verify-proxy.ps1 -ProcessName Antigravity -Port 7890
+```
+
+通过标准：目标进程有 ESTABLISHED 到 `127.0.0.1:7890`，且没有直连外网的连接。
+
+## 卸载
+
+```powershell
+powershell -ExecutionPolicy Bypass -File uninstall.ps1 -ExePath "C:\Apps\Cursor\Cursor.exe"
+powershell -ExecutionPolicy Bypass -File uninstall.ps1 -All    # 清掉本工具生成的一切
+```
+
+只删快捷方式、启动项和启动器文件。客户端本体、你的代理客户端、系统设置一律不动——因为本来就没改过。
+
+## 常见故障对照
+
+| 症状 | 判断 |
+|---|---|
+| `generate_204` 通，但客户端报 `dial tcp ... i/o timeout` | 启动器没生效，客户端是直连 exe 起的 |
+| 主进程命令行有 `--proxy-server`，后端仍超时 | 只做了第 2 层，缺环境变量 |
+| 自动更新后突然 `Error Loading Models` | 启动器被更新器删了，跑 `scripts/repair-launcher.ps1 -Restart` |
+| 代理端口没开 | `setup.ps1` 的 preflight 会直接告警，先起代理客户端 |
+| 登录页打不开 / 授权失败 | 见下节，先别重启 |
+
+## ⚠️ 一个用血换来的警告
+
+**不要用 `Stop-Process -Force` 杀掉一个已登录的客户端。**
+
+OAuth 刷新令牌有轮换机制：旧令牌作废、新令牌写回凭据管理器。如果你正好在这个窗口里把它硬杀，凭据就变成死条目——日志里是：
+
+```
+oauth2: "invalid_grant" "Bad Request"
+Failed to get OAuth token: failed to compute token
+```
+
+后果是必须重新走一次完整授权。而"陌生 IP + 短时间多次失败授权"很容易触发 Google 的账号验证（`Verify it's you` 或 `This browser or app may not be secure`），一旦卡在那里就不是重启能解决的了。
+
+正确做法：**正常关窗**，等它退干净（`CloseMainWindow()` 后最多等 15 秒）。本项目的 `repair-launcher.ps1` 已按这个顺序实现；并识别到"未登录"时以退出码 `4` 直接返回，绝不重启。
 
 ## 文件
 
 ```
-SKILL.md              英文版技能定义（Agent 读取这个）
-SKILL.zh-CN.md         中文版技能定义
-scripts/
-  diagnose.ps1         现状探测：代理进程、端口、系统代理、TUN、默认路由、目标进程连接表
-  make-launcher.ps1    生成 .cmd 包装脚本 + 桌面快捷方式（Chromium / EnvOnly 两种模式）
-  repair-launcher.ps1  更新后自愈：补齐启动器、校验快捷方式、检测运行实例是否丢了参数
-  verify-proxy.ps1     链路验证：连接数 + 直连数 + 日志关键字，带退出码
-references/
-  clients.md           各客户端注入参数与已知坑（英文）
-  diagnostics.md       错误关键字判读表与日志路径（英文）
+setup.ps1                   一键安装：探测客户端 → 生成启动器 → 建快捷方式（可选自启）
+uninstall.ps1               干净卸载，只删本工具生成的文件
+scripts/make-launcher.ps1   手动生成启动器（可指定模式、名称、目录）
+scripts/repair-launcher.ps1 自检自愈：启动器丢失 / 快捷方式失效 / 实例没走代理
+scripts/verify-proxy.ps1    按连接表判定是否真的走代理
+scripts/diagnose.ps1        环境体检：代理进程、端口、系统代理、TUN 适配器、目标连接
+references/clients.md       各客户端该用哪一层注入（含实测对照数据）
+references/diagnostics.md   日志关键字判读表
+SKILL.md                    给 AI Agent 用的技能定义（英文）
+SKILL.zh-CN.md              中文版
 ```
 
-## 自动更新后的自愈
+## 支持的客户端
 
-这是实践中最高频的失败场景。客户端更新完会以 `--updated` 自己拉起一个新进程，**不带任何启动参数**，于是直连；同时更新器还会重建安装目录，把 exe 旁边的 `.cmd` 删掉，桌面快捷方式随之指向空文件。
+实测：Antigravity（需要环境变量 + 参数两层）、Codex CLI（环境变量即可）、Gemini CLI、VS Code / Cursor 插件、Claude Code。
 
-`make-launcher.ps1` 因此把启动器写两份：
+任何 Electron 客户端基本都能用同一套；纯 CLI 工具用 `-Mode env` 即可。
 
-```
-%LOCALAPPDATA%\win-ai-client-proxy\launch-<slug>-proxy.cmd   ← 稳定副本，更新不动这里
-<安装目录>\launch-<slug>-proxy.cmd                            ← 方便使用，可能被更新抹掉
-```
+## License
 
-`repair-launcher.ps1` 检查四处并修复能修的：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/repair-launcher.ps1 `
-  -ExePath "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe" -Restart
-```
-
-| 检查项 | 修法 |
-| --- | --- |
-| 稳定副本是否存在、端口是否正确 | 调 `make-launcher.ps1` 重建 |
-| exe 旁副本是否存在 | 重建（目录不可写则跳过） |
-| 桌面快捷方式目标是否有效、是否带 `--proxy-server` | 重建快捷方式 |
-| 运行中实例命令行是否带 `--proxy-server` | `-Restart` 时杀掉重启，否则以退出码 `3` 退出 |
-
-附加参数：`-BackendProcess language_server`（改用连接表判定，证据更硬）、`-InstallAutostart`（登录时自检，写入启动文件夹）、`-UninstallAutostart`。退出码 `0` 健康 / `3` 需重启 / `1` 无法修复。
-
-脚本会排除 `--type=` 的子进程和 `--import=` 的 sidecar 包装进程，只有**所有主进程都不带参数**时才算失效——Electron 会把代理配置下发给子进程，逐个要求会误报。
-
-## 用法
-
-### 1. 诊断
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/diagnose.ps1 -Port 7890
-```
-
-输出：代理客户端进程、监听端口、系统代理、TUN 虚拟网卡是否存在、默认路由归属、目标进程、目标的连接表、代理与直连的连通性对比。
-
-### 2. 生成启动器
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/make-launcher.ps1 `
-  -ExePath "$env:LOCALAPPDATA\Programs\Antigravity\Antigravity.exe" `
-  -Port 7890 -Name "Antigravity 代理启动"
-```
-
-- `-Mode Chromium`（默认）：启动器带 `--proxy-server`，适用于 Antigravity 这类
-- `-Mode EnvOnly`：只注入环境变量，适用于 Codex CLI 这类
-
-产物：exe 同目录的 `launch-<name>-proxy.cmd`（目录不可写时自动落到桌面）+ 桌面快捷方式（带图标）。
-
-### 3. 验证（唯一可信判据）
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verify-proxy.ps1 -ProcessName language_server -Port 7890
-```
-
-通过条件：到代理端口有 ESTABLISHED 连接、无外网直连、日志无 `i/o timeout`。
-
-退出码：`0` 通过，`1` 未通过，`2` 进程未运行。
-
-## 状态判读速查
-
-| 日志关键字 | 含义 |
-| --- | --- |
-| `dial tcp ...: i/o timeout` | 没走代理（提升注入层级） |
-| `503 No capacity available` | 代理已通，服务端容量/额度问题（与网络无关） |
-| `oauth2: invalid_grant` | 登录态失效，重新登录 |
-| `reason=ineligible` + `SetUserTier ""` | 账号资格不符（地区/账号类型/年龄） |
-| 日志时间戳数分钟不动、CPU 不涨 | 真死锁，重启 |
-
-## 已知限制
-
-- 客户端自动更新会重置启动入口（常见是更新器把 exe 旁的包装脚本一起删掉），用 `repair-launcher.ps1 -Restart` 恢复
-- 从开始菜单、任务栏、托盘启动会绕开参数，退回直连——这类入口无法被包装，只能从快捷方式启动
-- 不处理账号层面的地区限制：Google / OpenAI 的服务资格校验与代理无关
-- 不使用 TUN / 虚拟网卡，也不修改全局系统代理；这类全局接管会拖慢本地内网、git 与 pip，本技能只为「单个客户端走代理」这一件事服务
-
-## 免责
-
-仅在你拥有并管理的机器与账号上使用。项目不修改系统级网络配置，不注入任何第三方证书，不涉及绕过服务商账号验证。
-
+MIT
