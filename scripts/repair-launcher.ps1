@@ -219,8 +219,22 @@ if (-not $mains) {
     Say ("  backend -> proxy {0} : {1} connection(s)" -f $Port, $hit)
     Say ("  backend -> internet directly : {0} connection(s)" -f $directIds)
     if ($hit -eq 0) {
-      $needRestart = $true
-      $problems.Add("backend holds no connection to the proxy port (it is dialing out directly)")
+      # Unauthenticated clients make no API calls, so 0 connections proves nothing.
+      # Check the log before blaming the proxy - and never restart in that state.
+      $lsLog = "$env:APPDATA\Antigravity\logs\language_server.log"
+      $signedOut = $false
+      if (Test-Path -LiteralPath $lsLog) {
+        $tail = Get-Content -LiteralPath $lsLog -Tail 80 -ErrorAction SilentlyContinue
+        if ($tail -match 'not logged into|invalid_grant|no credential') { $signedOut = $true }
+      }
+      if ($signedOut) {
+        Say "  client is NOT signed in - no API traffic to measure yet" 'Yellow'
+        Say "  sign in first, then re-run this check; no restart performed" 'Yellow'
+        $signedOutOnly = $true
+      } else {
+        $needRestart = $true
+        $problems.Add("backend holds no connection to the proxy port (it is dialing out directly)")
+      }
     }
   } else {
     Say "  no backend process found; falling back to the command-line check" 'Yellow'
@@ -236,9 +250,30 @@ if (-not $mains) {
 if ($needRestart) {
   if ($Restart) {
     Say "`n=== 4. restarting through the wrapper ===" 'Cyan'
-    Get-Process $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Graceful first. Force-killing an Electron client while it is loading or refreshing
+    # its OAuth state can lose the rotated refresh token and silently sign the user out
+    # (symptom: oauth2: "invalid_grant" on every later request, credential entry dead).
+    $closed = $false
+    foreach ($p in (Get-Process $procName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })) {
+      $p.CloseMainWindow() | Out-Null
+      $closed = $true
+    }
+    if ($closed) {
+      Say "  asked the client to close, waiting up to 15s"
+      for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Seconds 1
+        if (-not (Get-Process $procName -ErrorAction SilentlyContinue)) { break }
+      }
+    }
+    $remaining = Get-Process $procName -ErrorAction SilentlyContinue
+    if ($remaining) {
+      Say "  still running after graceful close; forcing (auth state may be at risk)" 'Yellow'
+      $remaining | Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 2500
+    }
+    # the backend is a child of the main process and normally dies with it; only sweep leftovers
     Get-Process language_server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 3000
+    Start-Sleep -Milliseconds 1500
     Start-Process -FilePath $storeCmdPath -WindowStyle Hidden
     Say "  relaunched via $storeCmdPath, waiting ${WaitSeconds}s"
     Start-Sleep -Seconds $WaitSeconds
@@ -291,4 +326,5 @@ if ($InstallAutostart -or $UninstallAutostart) {
 
 if ($needRestart -and -not $Restart) { exit 3 }
 if ($problems.Count -gt 0 -and (-not $Restart -or $fixed.Count -eq 0)) { exit 1 }
+if ($signedOutOnly) { exit 4 }
 exit 0

@@ -97,7 +97,11 @@ powershell -ExecutionPolicy Bypass -File scripts/repair-launcher.ps1 `
 - `-BackendProcess language_server`：额外用连接表判定，比只看命令行更硬
 - `-InstallAutostart` / `-UninstallAutostart`：在启动文件夹放/删一条，每次登录自检
 
-退出码：`0` 健康，`3` 需要重启但未重启，`1` 无法修复。
+退出码：`0` 健康，`3` 需要重启但未重启，`4` 客户端未登录（无法判定，不重启），`1` 无法修复。
+
+**绝不要强杀正在加载或刷新登录态的客户端。** Electron 客户端在 OAuth 令牌轮换的瞬间被 `Stop-Process -Force` 打断，新令牌来不及落盘，旧令牌即被作废，表现为此后每个请求都报 `oauth2: "invalid_grant" "Bad Request"`，用户被静默登出，且凭据条目（Windows 凭据管理器 `gemini:antigravity`）变成死条目。所以脚本的重启路径是：先 `CloseMainWindow()` 优雅关闭并等待最多 15 秒，只有仍存活才强杀。手工操作时也应先关窗口，不要直接 kill 进程。
+
+判定的第三个陷阱：**未登录时后端没有任何 API 请求，连接数天然为 0**。此时不能判成"没走代理"并去重启，脚本会先读日志，若出现 `not logged into` / `invalid_grant` 就报"未登录"并以退出码 `4` 结束，不动进程。
 
 判定"运行中实例"时会排除 `--type=`（渲染、GPU、工具进程）和 `--import=`（sidecar loader 包装进程），只要**主进程里有一个**带 `--proxy-server` 就算通过——Electron 会把代理配置下发给子进程，逐个要求反而全是误报。
 

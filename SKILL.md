@@ -99,7 +99,11 @@ Flags:
 - `-BackendProcess language_server`: also judge by connection table, which is stronger evidence than the command line
 - `-InstallAutostart` / `-UninstallAutostart`: add or remove a Startup-folder entry so the check runs at every logon
 
-Exit codes: `0` healthy, `3` restart needed but not performed, `1` unrepairable.
+Exit codes: `0` healthy, `3` restart needed but not performed, `4` client is not signed in (cannot be judged, no restart), `1` unrepairable.
+
+**Never force-kill a client that is loading or refreshing its login state.** If an Electron client is killed with `Stop-Process -Force` mid OAuth token rotation, the rotated token never reaches disk and the old one is revoked - every later request then fails with `oauth2: "invalid_grant" "Bad Request"`, the user is silently signed out, and the credential entry (Windows Credential Manager `gemini:antigravity`) becomes dead. The restart path therefore calls `CloseMainWindow()` first, waits up to 15 seconds, and only force-kills what survives. Do the same by hand: close the window, do not kill the process.
+
+A third trap when judging: **an unauthenticated backend makes no API calls, so its connection count is naturally 0.** Do not call that "not using the proxy" and restart it. The script reads the log first; on `not logged into` / `invalid_grant` it reports "not signed in" and exits `4` without touching the process.
 
 When identifying the running instance, helper processes are excluded: `--type=` (renderer, GPU, utility) and `--import=` (sidecar loader wrappers). **One** main process carrying the flag is enough - Electron forwards proxy configuration to its children, so demanding the flag on every process produces false alarms.
 
